@@ -35,12 +35,13 @@ UniFi Protect supports adopting third-party cameras via ONVIF, but Reolink camer
 ### Purpose
 Validated DB write proxy. No camera logic, no protocol handling. Accepts structured event payloads, validates them, writes to Protect's PostgreSQL. ~500 lines of Go.
 
-### API (4 endpoints, nothing else)
+### API (5 endpoints, nothing else)
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `POST` | `/event/start` | Create event + smartDetectObject + thumbnail |
+| `POST` | `/event/start` | Create event (+ smartDetectObject + thumbnail for smart detections) |
 | `POST` | `/event/end` | Update event end timestamp |
+| `POST` | `/event/attach` | (1.1.0) Add a smartDetectType + smartDetectObject to an open thirdeye event |
 | `GET` | `/cameras` | List adopted third-party cameras (IDs, MACs, IPs) |
 | `GET` | `/health` | Status + schema fingerprint + Protect version |
 
@@ -66,6 +67,20 @@ The injector is type-agnostic — it validates the type exists in Protect's voca
 
 Response: `{"eventId": "uuid", "smartDetectObjectId": "uuid"}`
 
+`cameraId` may be a UUID or a 24-char hex Protect object id (current Protect versions use the latter).
+
+**`eventType` (1.1.0, optional):** `smartDetectZone` (default), `motion`, `ring`.
+- `motion`: no `type`, `smartDetectTypes = []`, no smartDetectObject, `thumbnail` optional; ended via `/event/end`.
+- `ring`: instantaneous (`end = start = timestamp`, no buffers), `thumbnail` optional.
+
+### POST /event/attach payload (1.1.0)
+```json
+{"eventId": "uuid", "type": "animal", "timestamp": 1711094401000, "score": 85, "thumbnail": "<optional base64 jpeg>"}
+```
+Only events with `metadata.source = "thirdeye"` and type `smartDetectZone` can be extended (404 otherwise).
+Appends the type to `events.smartDetectTypes`, raises `events.score` to the max, inserts a smartDetectObject
+(own thumbnail if given, else the event's first thumbnail is reused). Idempotent per type.
+
 ### POST /event/end payload
 ```json
 {
@@ -89,17 +104,17 @@ Response: `{"eventId": "uuid", "smartDetectObjectId": "uuid"}`
 **Insert event + SDO + thumbnail (one transaction):**
 ```sql
 BEGIN;
-INSERT INTO events (id, type, start, "cameraId", score, "smartDetectTypes",
-  metadata, locked, "thumbnailId", "createdAt", "updatedAt")
-VALUES ($1, 'smartDetectZone', $2, $3, $4, $5::json,
-  $6::json, false, $7, $8, $9);
+INSERT INTO events (id, type, start, "end", "cameraId", score, "smartDetectTypes",
+  metadata, locked, "createdAt", "updatedAt")
+VALUES ($1, $2, $3, $4, $5, $6, $7::json, $8::json, false, $9, $10);
+-- (events has no "thumbnailId" column on current Protect; thumbnails are linked via smartDetectObjects)
 
 INSERT INTO "smartDetectObjects" (id, "eventId", "thumbnailId", "cameraId",
   type, attributes, "detectedAt", metadata, "createdAt", "updatedAt")
 VALUES ($1, $2, $3, $4, $5, $6, $7, '{}'::json, $8, $9);
 
-INSERT INTO thumbnails (id, "eventId", "cameraId", "createdAt", data)
-VALUES ($1, $2, $3, $4, $5);
+INSERT INTO thumbnails (id, "eventId", "cameraId", "createdAt", "updatedAt", content)
+VALUES ($1, $2, $3, $4, $5, $6);
 COMMIT;
 ```
 
@@ -219,10 +234,23 @@ camera_overrides:
 
 discovery:
   poll_interval_sec: 60
+  backoff_max_sec: 1800             # per-camera connect back-off cap (starts at poll_interval_sec, doubles)
+  credentials_backoff_sec: 900      # start value after CredentialsInvalidError / locked login
+  credentials_backoff_max_sec: 7200
+  health_check_interval_sec: 60     # Baichuan push connection health check
+  health_fail_threshold: 3          # consecutive dead checks before reconnect
 
 detection:
-  debounce_sec: 2
+  debounce_sec: 2              # an "off" is delayed this long; a re-detection within it continues the same event
   snapshot_on_detect: true
+  snapshot_stream: main        # or "sub" for smaller thumbnails
+  max_event_duration_sec: 600  # force-end events stuck open longer than this
+  # Need injector >= 1.1.0 — keep false until it is deployed:
+  multi_type_events: false     # person+animal on one camera -> one event (POST /event/attach)
+  motion_events: false         # Reolink motion -> Protect "motion" events
+  motion_debounce_sec: 5
+  motion_snapshot: false
+  doorbell_events: false       # visitor/doorbell press -> Protect "ring" event
 
 logging:
   level: INFO

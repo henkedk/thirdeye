@@ -7,7 +7,23 @@ import (
 	"time"
 )
 
-var uuidRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+// Protect IDs are either UUIDs (events, smartDetectObjects) or 24-char hex
+// object ids (cameras on current Protect versions, e.g. 672e862e0133bb03e40003f1).
+// The deployed 1.0.0 binary already accepted both; this keeps the source in sync.
+var uuidRegex = regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24})$`)
+
+// Event types the injector can create.
+const (
+	EventTypeSmartDetect = "smartDetectZone"
+	EventTypeMotion      = "motion"
+	EventTypeRing        = "ring"
+)
+
+var validEventTypes = map[string]bool{
+	EventTypeSmartDetect: true,
+	EventTypeMotion:      true,
+	EventTypeRing:        true,
+}
 
 // All smart detection types supported by UniFi Protect.
 // The injector accepts any of these — the bridge client decides which ones it can provide.
@@ -36,6 +52,17 @@ func validateUUID(s string) error {
 		return fmt.Errorf("invalid UUID format: %s", s)
 	}
 	return nil
+}
+
+// normalizeEventType maps "" to smartDetectZone and validates the rest.
+func normalizeEventType(t string) (string, error) {
+	if t == "" {
+		return EventTypeSmartDetect, nil
+	}
+	if !validEventTypes[t] {
+		return "", fmt.Errorf("invalid event type: %s", t)
+	}
+	return t, nil
 }
 
 func validateTimestamp(ts int64) error {
@@ -69,7 +96,18 @@ func validateThumbnail(b64 string) ([]byte, error) {
 	if b64 == "" {
 		return nil, fmt.Errorf("thumbnail is required")
 	}
+	return decodeJPEG(b64)
+}
 
+// validateOptionalThumbnail is like validateThumbnail but returns (nil, nil) for "".
+func validateOptionalThumbnail(b64 string) ([]byte, error) {
+	if b64 == "" {
+		return nil, nil
+	}
+	return decodeJPEG(b64)
+}
+
+func decodeJPEG(b64 string) ([]byte, error) {
 	data, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
 		return nil, fmt.Errorf("thumbnail base64 decode failed: %w", err)

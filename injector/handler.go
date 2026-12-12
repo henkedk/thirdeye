@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -33,6 +34,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /event/start", s.handleEventStart)
 	mux.HandleFunc("POST /event/end", s.handleEventEnd)
+	mux.HandleFunc("POST /event/attach", s.handleEventAttach)
 	mux.HandleFunc("GET /cameras", s.handleCameras)
 	mux.HandleFunc("GET /health", s.handleHealth)
 	return s.middlewareIPAllow(s.middlewareAuth(mux))
@@ -105,7 +107,8 @@ func (s *Server) checkRateLimit(cameraID string) bool {
 
 type eventStartRequest struct {
 	CameraID  string `json:"cameraId"`
-	Type      string `json:"type"`
+	EventType string `json:"eventType"` // "" / smartDetectZone (default), motion, ring
+	Type      string `json:"type"`      // smart detect type; only for smartDetectZone
 	Timestamp int64  `json:"timestamp"`
 	Score     int    `json:"score"`
 	Thumbnail string `json:"thumbnail"`
@@ -123,9 +126,18 @@ func (s *Server) handleEventStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := validateDetectType(req.Type); err != nil {
+	eventType, err := normalizeEventType(req.EventType)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	if eventType == EventTypeSmartDetect {
+		if err := validateDetectType(req.Type); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	} else {
+		req.Type = ""
 	}
 	if err := validateTimestamp(req.Timestamp); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -135,7 +147,12 @@ func (s *Server) handleEventStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	thumbnailData, err := validateThumbnail(req.Thumbnail)
+	var thumbnailData []byte
+	if eventType == EventTypeSmartDetect {
+		thumbnailData, err = validateThumbnail(req.Thumbnail)
+	} else {
+		thumbnailData, err = validateOptionalThumbnail(req.Thumbnail)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -160,14 +177,14 @@ func (s *Server) handleEventStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := s.db.InsertEvent(req.CameraID, req.Type, req.Timestamp, req.Score, thumbnailData, s.cfg.PreBufferMs, s.cfg.PostBufferMs)
+	result, err := s.db.InsertTypedEvent(eventType, req.CameraID, req.Type, req.Timestamp, req.Score, thumbnailData, s.cfg.PreBufferMs, s.cfg.PostBufferMs)
 	if err != nil {
 		s.logger.Error("inserting event", "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "database error"})
 		return
 	}
 
-	s.logger.Info("event started", "eventId", result.EventID, "cameraId", req.CameraID, "type", req.Type)
+	s.logger.Info("event started", "eventId", result.EventID, "cameraId", req.CameraID, "eventType", eventType, "type", req.Type)
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -200,6 +217,59 @@ func (s *Server) handleEventEnd(w http.ResponseWriter, r *http.Request) {
 
 	s.logger.Info("event ended", "eventId", req.EventID)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+type eventAttachRequest struct {
+	EventID   string `json:"eventId"`
+	Type      string `json:"type"`
+	Timestamp int64  `json:"timestamp"`
+	Score     int    `json:"score"`
+	Thumbnail string `json:"thumbnail"` // optional; the event's first thumbnail is reused if empty
+}
+
+// handleEventAttach adds a smart detect type (and smartDetectObject) to an open
+// thirdeye smartDetectZone event, so one Protect event can carry e.g. person+animal.
+func (s *Server) handleEventAttach(w http.ResponseWriter, r *http.Request) {
+	var req eventAttachRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if err := validateUUID(req.EventID); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := validateDetectType(req.Type); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := validateTimestamp(req.Timestamp); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := validateScore(req.Score); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	thumbnailData, err := validateOptionalThumbnail(req.Thumbnail)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	sdoID, err := s.db.AttachType(req.EventID, req.Type, req.Timestamp, req.Score, thumbnailData)
+	if errors.Is(err, ErrEventNotAttachable) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		s.logger.Error("attaching type", "error", err, "eventId", req.EventID)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "database error"})
+		return
+	}
+
+	s.logger.Info("type attached", "eventId", req.EventID, "type", req.Type, "smartDetectObjectId", sdoID)
+	writeJSON(w, http.StatusOK, map[string]string{"eventId": req.EventID, "smartDetectObjectId": sdoID})
 }
 
 func (s *Server) handleCameras(w http.ResponseWriter, r *http.Request) {

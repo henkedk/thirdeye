@@ -7,7 +7,6 @@ import signal
 import sys
 
 from .camera_manager import CameraManager
-from .classifier import Classifier
 from .config import load_config
 from .injector_client import InjectorClient
 
@@ -43,8 +42,12 @@ async def run(config_path: str) -> None:
         await client.close()
         sys.exit(1)
 
-    classifier = Classifier(debounce_sec=config.detection.debounce_sec)
-    manager = CameraManager(config, client, classifier)
+    det = config.detection
+    logger.info(
+        "features: debounce=%.1fs max_event=%.0fs multi_type=%s motion=%s doorbell=%s",
+        det.debounce_sec, det.max_event_duration_sec, det.multi_type_events, det.motion_events, det.doorbell_events,
+    )
+    manager = CameraManager(config, client)
 
     stop_event = asyncio.Event()
 

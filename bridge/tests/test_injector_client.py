@@ -10,13 +10,6 @@ import pytest
 from thirdeye_bridge.injector_client import InjectorClient, InjectorError
 
 
-@pytest.fixture
-def event_loop():
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
-
-
 class TestInjectorClient:
     """Test request building and token headers using a real aiohttp test server."""
 
@@ -47,7 +40,13 @@ class TestInjectorClient:
             recorded.append(("POST", "/event/end", dict(request.headers), body))
             return aiohttp.web.json_response({"status": "ok"})
 
+        async def handle_event_attach(request):
+            body = await request.json()
+            recorded.append(("POST", "/event/attach", dict(request.headers), body))
+            return aiohttp.web.json_response({"smartDetectObjectId": "sdo-uuid-2"})
+
         app = aiohttp.web.Application()
+        app.router.add_post("/event/attach", handle_event_attach)
         app.router.add_get("/health", handle_health)
         app.router.add_get("/cameras", handle_cameras)
         app.router.add_post("/event/start", handle_event_start)
@@ -119,6 +118,38 @@ class TestInjectorClient:
         body = recorded[0][3]
         assert body["eventId"] == "evt-uuid-1"
         assert body["timestamp"] == 1711094410000
+        await client.close()
+
+
+    @pytest.mark.asyncio
+    async def test_attach_type_payload(self, client, mock_server):
+        _, recorded = mock_server
+        sdo = await client.attach_type("evt-uuid-1", "animal", 1711094401000, 85, thumbnail_b64="dGVzdA==")
+        assert sdo == "sdo-uuid-2"
+        path, body = recorded[0][1], recorded[0][3]
+        assert path == "/event/attach"
+        assert body == {"eventId": "evt-uuid-1", "type": "animal", "timestamp": 1711094401000,
+                        "score": 85, "thumbnail": "dGVzdA=="}
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_motion_event_payload(self, client, mock_server):
+        _, recorded = mock_server
+        res = await client.start_motion_event("cam-uuid-1", 1711094400000, 85)
+        assert res.event_id == "evt-uuid-1"
+        body = recorded[0][3]
+        assert body["eventType"] == "motion"
+        assert "type" not in body and "thumbnail" not in body
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_ring_event_payload(self, client, mock_server):
+        _, recorded = mock_server
+        event_id = await client.ring_event("cam-uuid-1", 1711094400000, thumbnail_b64="dGVzdA==")
+        assert event_id == "evt-uuid-1"
+        body = recorded[0][3]
+        assert body["eventType"] == "ring" and body["cameraId"] == "cam-uuid-1"
+        assert body["thumbnail"] == "dGVzdA=="
         await client.close()
 
 
