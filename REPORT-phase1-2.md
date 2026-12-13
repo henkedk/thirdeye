@@ -129,3 +129,27 @@ How to read the results: if B differs (size, timing, linkage), it is cause 4 or 
 ## Other observations
 - `InjectorClient` retries `POST /event/start` on network errors. If the first request was committed but the response was lost, this can create a duplicate event. That was already the case before this work; it is rare and I left it unchanged.
 - Untracked files in the repo root (`fetch_udm_schema.sh`, `get_schema.py`, `tools/`, `.claude/`, the deployed binary) were not committed.
+
+## Task 2: thirdeye events searchable in Protect (injector 1.2.0)
+
+**What changed (injector only, the bridge is unchanged and compatible):**
+- New `injector/labels.go`. On **event start (all types: smartDetectZone, motion, ring), attach and end**, the injector rebuilds the event's `"detectionLabels"` row the way Protect's `refreshDetectionLabels()` does: `INSERT … ON CONFLICT ("eventId") DO UPDATE SET labels, "flattenIdentities", "updatedAt"=NOW()`. The id is 24 hex, set only on first insert. Label names are `camera:<id>`, `eventType:<type>`, `smartDetectType:<t>` (from `metadata.detectedThumbnails`, plus `smartDetectTypes` so pre-1.2 events still get them), and `color:`/`vehicleType:` from thumbnail attributes. lids are looked up by name. A missing name is inserted (`id` = 24 random hex, `lid` from the default sequence, `lastSeen` = now) using `ON CONFLICT (name) DO NOTHING` and a re-read if two writers race. The injector then logs a **WARN: "created new Protect label names; restart Protect once…"** with the names.
+- The label work runs inside a **savepoint** in the event transaction. If it fails, only the label writes are rolled back: the event is still committed and an ERROR is logged ("event written but not searchable"). Only events with `metadata.source='thirdeye'` are touched.
+- smartDetectZone events now get native `metadata.detectedThumbnails` `[{type, objectId: <SDO id>, confidence, clockBestWall: <detectedAt>, croppedId: <thumbnailId>, attributes: {}}]`. Attach appends to it (replacing by objectId) and keeps every other key (source/version stay as they were). Motion/ring metadata is unchanged (`{"source","version"}`).
+- New optional `licensePlate` / `faceName` on `/event/start` and `/event/attach` (≤64 chars, no control characters). Plate → `detectedThumbnails[].name` + `metadata.licensePlate {"name","confidenceLevel": score}`. Face → `detectedThumbnails[].group.matchedName`. Both → `"flattenIdentities"` (deduplicated, space separated, cut to 255 chars). The bridge doesn't send these yet.
+- `thumbnails` inserts now set `"isFullfov"=true`, `"timestamp"` = detectedAt (the request timestamp) and `width`/`height` from the JPEG header (`image.DecodeConfig`; 0/0 if the header can't be read).
+- The startup schema check now also requires `thumbnails.isFullfov/timestamp/width/height`, plus the `labels` and `detectionLabels` tables. The **schema fingerprint in `/health` therefore changes.** Version is now `1.2.0`. SPEC.md is updated.
+- **`build-injector.sh` was broken.** It mounted only `injector/` and wrote `-o ../thirdeye-injector-arm64`, i.e. to `/` inside the container, so the binary was thrown away and the root file never changed. It now mounts the repo root, builds with `CGO_ENABLED=0 -trimpath -buildvcs=false`, and writes `./thirdeye-injector-arm64`.
+
+**Not native-identical / assumptions:** the `flattenIdentities` separator (space) and `licensePlate.confidenceLevel` (= score) are my best guesses; I didn't check them against a native plate event. `labels."lastSeen"` is only set when a label is created; existing labels are not touched.
+
+**Tests:**
+- `go vet ./...` (also with `-tags integration`): clean.
+- `go test ./...`: **17 passed**. New tests cover label-name building (smartDetectZone with attributes, motion, ring), detectedThumbnails shape, metadata merge/preservation, flattenIdentities including truncation, the upsert/label/thumbnail SQL and args, JPEG dimensions, and identity validation.
+- New `injector/integration_test.go` (build tag `integration`) runs against a throwaway `postgres:16-alpine` container with a reduced Protect-like schema: **3 passed**. They cover the full lifecycle (start → attach with plate, which creates a new label → idempotent re-attach → end upserts the same row and bumps `updatedAt`), motion/ring/face events, and a broken `detectionLabels` table, where the event still commits and the label created inside the savepoint is rolled back. The schema there is my reconstruction, not a dump from the UDM.
+
+**Binary:** `dist/thirdeye-injector-arm64-1.2.0` (also at `./thirdeye-injector-arm64`), static ARM64, built with `sudo ./build-injector.sh` (docker golang:1.23-alpine). sha256 `363fc12f30e994664a1c633411019c577d17daaf621080bb73d26c74abf8d646`.
+
+**Note:** the build overwrote the untracked root `./thirdeye-injector-arm64` (previously sha256 `411e933a49e1db6706769279ddf6455b4454a6b91986ab6a0b1b01f28439d24c`, Mar 27). There is no other local copy. If that is the binary on the UDM, the copy there is the only one left.
+
+**Deploy checklist:** deploy the binary. `/health` should show `version 1.2.0` and `schemaValid: true`. Trigger a detection and check `SELECT * FROM "detectionLabels" WHERE "eventId"='<id>'`. If the log shows the "restart Protect once" warning, restart Protect once.

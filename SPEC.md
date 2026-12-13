@@ -81,6 +81,21 @@ Only events with `metadata.source = "thirdeye"` and type `smartDetectZone` can b
 Appends the type to `events.smartDetectTypes`, raises `events.score` to the max, inserts a smartDetectObject
 (own thumbnail if given, else the event's first thumbnail is reused). Idempotent per type.
 
+**Identities (1.2.0, optional, `smartDetectZone` start and attach):** `"licensePlate": "B-AB 123"`, `"faceName": "Alice"`
+(≤ 64 chars, no control characters). Plate → `detectedThumbnails[].name` + `metadata.licensePlate {"name","confidenceLevel"}`;
+face → `detectedThumbnails[].group.matchedName`; both → `detectionLabels."flattenIdentities"`.
+
+### Protect Search (1.2.0)
+Protect's Search (`GET /api/detection-search`) only returns events that have a `"detectionLabels"` row. On start,
+attach and end the injector rebuilds that row the way Protect's `refreshDetectionLabels()` does (upsert on `"eventId"`):
+labels = lids of `camera:<cameraId>`, `eventType:<type>`, `smartDetectType:<t>` (from `metadata.detectedThumbnails`
+and `smartDetectTypes`), `color:<val>` / `vehicleType:<val>` (thumbnail attributes). Missing names are inserted into
+`labels` and logged as a warning: **Protect caches labels in memory and must be restarted once** to search for them.
+Label writes run in a savepoint; if they fail, the event is still written and the error is logged.
+smartDetectZone events also get native-style `metadata.detectedThumbnails`
+(`type, objectId, confidence, clockBestWall, croppedId, attributes`). Thumbnail rows get `isFullfov = true`,
+`timestamp = detectedAt` and `width`/`height` from the JPEG header.
+
 ### POST /event/end payload
 ```json
 {

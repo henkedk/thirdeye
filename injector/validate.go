@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"regexp"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Protect IDs are either UUIDs (events, smartDetectObjects) or 24-char hex
@@ -123,4 +125,29 @@ func decodeJPEG(b64 string) ([]byte, error) {
 	}
 
 	return data, nil
+}
+
+// maxIdentityLen bounds plate text and face names (flattenIdentities is varchar 255).
+const maxIdentityLen = 64
+
+// validateIdentity checks the optional plate text and face name: valid UTF-8, at most
+// 64 characters, no control characters.
+func validateIdentity(values ...string) error {
+	for _, v := range values {
+		if v == "" {
+			continue
+		}
+		if !utf8.ValidString(v) {
+			return fmt.Errorf("identity is not valid UTF-8")
+		}
+		if utf8.RuneCountInString(v) > maxIdentityLen {
+			return fmt.Errorf("identity longer than %d characters", maxIdentityLen)
+		}
+		for _, r := range v {
+			if unicode.IsControl(r) {
+				return fmt.Errorf("identity contains control characters")
+			}
+		}
+	}
+	return nil
 }

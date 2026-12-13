@@ -112,6 +112,21 @@ type eventStartRequest struct {
 	Timestamp int64  `json:"timestamp"`
 	Score     int    `json:"score"`
 	Thumbnail string `json:"thumbnail"`
+	// Optional recognition results (smartDetectZone only). Written into
+	// metadata.detectedThumbnails / metadata.licensePlate and "flattenIdentities".
+	LicensePlate string `json:"licensePlate,omitempty"`
+	FaceName     string `json:"faceName,omitempty"`
+}
+
+// logLabels reports the search-label side effects of a write.
+func (s *Server) logLabels(eventID string, lo labelOutcome) {
+	if lo.LabelErr != nil {
+		s.logger.Error("updating detectionLabels failed; event written but not searchable", "eventId", eventID, "error", lo.LabelErr)
+	}
+	if len(lo.NewLabels) > 0 {
+		s.logger.Warn("created new Protect label names; restart Protect once so Search picks them up (it caches labels in memory)",
+			"eventId", eventID, "labels", lo.NewLabels)
+	}
 }
 
 func (s *Server) handleEventStart(w http.ResponseWriter, r *http.Request) {
@@ -136,8 +151,13 @@ func (s *Server) handleEventStart(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		if err := validateIdentity(req.LicensePlate, req.FaceName); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 	} else {
 		req.Type = ""
+		req.LicensePlate, req.FaceName = "", ""
 	}
 	if err := validateTimestamp(req.Timestamp); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -177,13 +197,15 @@ func (s *Server) handleEventStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := s.db.InsertTypedEvent(eventType, req.CameraID, req.Type, req.Timestamp, req.Score, thumbnailData, s.cfg.PreBufferMs, s.cfg.PostBufferMs)
+	result, err := s.db.InsertTypedEvent(eventType, req.CameraID, req.Type, req.Timestamp, req.Score, thumbnailData, s.cfg.PreBufferMs, s.cfg.PostBufferMs,
+		identity{LicensePlate: req.LicensePlate, FaceName: req.FaceName})
 	if err != nil {
 		s.logger.Error("inserting event", "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "database error"})
 		return
 	}
 
+	s.logLabels(result.EventID, result.labelOutcome)
 	s.logger.Info("event started", "eventId", result.EventID, "cameraId", req.CameraID, "eventType", eventType, "type", req.Type)
 	writeJSON(w, http.StatusOK, result)
 }
@@ -209,22 +231,26 @@ func (s *Server) handleEventEnd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.db.UpdateEventEnd(req.EventID, req.Timestamp, s.cfg.PostBufferMs); err != nil {
+	lo, err := s.db.UpdateEventEnd(req.EventID, req.Timestamp, s.cfg.PostBufferMs)
+	if err != nil {
 		s.logger.Error("updating event end", "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 
+	s.logLabels(req.EventID, lo)
 	s.logger.Info("event ended", "eventId", req.EventID)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 type eventAttachRequest struct {
-	EventID   string `json:"eventId"`
-	Type      string `json:"type"`
-	Timestamp int64  `json:"timestamp"`
-	Score     int    `json:"score"`
-	Thumbnail string `json:"thumbnail"` // optional; the event's first thumbnail is reused if empty
+	EventID      string `json:"eventId"`
+	Type         string `json:"type"`
+	Timestamp    int64  `json:"timestamp"`
+	Score        int    `json:"score"`
+	Thumbnail    string `json:"thumbnail"` // optional; the event's first thumbnail is reused if empty
+	LicensePlate string `json:"licensePlate,omitempty"`
+	FaceName     string `json:"faceName,omitempty"`
 }
 
 // handleEventAttach adds a smart detect type (and smartDetectObject) to an open
@@ -251,13 +277,18 @@ func (s *Server) handleEventAttach(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if err := validateIdentity(req.LicensePlate, req.FaceName); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	thumbnailData, err := validateOptionalThumbnail(req.Thumbnail)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 
-	sdoID, err := s.db.AttachType(req.EventID, req.Type, req.Timestamp, req.Score, thumbnailData)
+	res, err := s.db.AttachType(req.EventID, req.Type, req.Timestamp, req.Score, thumbnailData,
+		identity{LicensePlate: req.LicensePlate, FaceName: req.FaceName})
 	if errors.Is(err, ErrEventNotAttachable) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
@@ -268,8 +299,9 @@ func (s *Server) handleEventAttach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.logger.Info("type attached", "eventId", req.EventID, "type", req.Type, "smartDetectObjectId", sdoID)
-	writeJSON(w, http.StatusOK, map[string]string{"eventId": req.EventID, "smartDetectObjectId": sdoID})
+	s.logLabels(req.EventID, res.labelOutcome)
+	s.logger.Info("type attached", "eventId", req.EventID, "type", req.Type, "smartDetectObjectId", res.SmartDetectObjectID)
+	writeJSON(w, http.StatusOK, map[string]string{"eventId": req.EventID, "smartDetectObjectId": res.SmartDetectObjectID})
 }
 
 func (s *Server) handleCameras(w http.ResponseWriter, r *http.Request) {

@@ -57,23 +57,26 @@ func generate24HexID() (string, error) {
 type EventStartResult struct {
 	EventID             string `json:"eventId"`
 	SmartDetectObjectID string `json:"smartDetectObjectId,omitempty"`
+	labelOutcome
 }
 
 // InsertEvent creates an event, smartDetectObject, and thumbnail in a single transaction.
 // Kept for the original smartDetectZone code path.
 func (d *DB) InsertEvent(cameraID, detectType string, timestamp int64, score int, thumbnailData []byte, preBufferMs, postBufferMs int64) (*EventStartResult, error) {
-	return d.InsertTypedEvent(EventTypeSmartDetect, cameraID, detectType, timestamp, score, thumbnailData, preBufferMs, postBufferMs)
+	return d.InsertTypedEvent(EventTypeSmartDetect, cameraID, detectType, timestamp, score, thumbnailData, preBufferMs, postBufferMs, identity{})
 }
 
 // InsertTypedEvent creates an event of the given Protect type in one transaction:
 //
-//   - smartDetectZone: event + smartDetectObject + thumbnail (thumbnail required)
+//   - smartDetectZone: event + smartDetectObject + thumbnail (thumbnail required),
+//     metadata.detectedThumbnails like native events
 //   - motion:          event (smartDetectTypes []) + optional thumbnail, buffered start
 //   - ring:            instantaneous event (end = start) + optional thumbnail, no buffers
-func (d *DB) InsertTypedEvent(eventType, cameraID, detectType string, timestamp int64, score int, thumbnailData []byte, preBufferMs, postBufferMs int64) (*EventStartResult, error) {
+//
+// All types also get their "detectionLabels" row so Protect's Search finds them.
+func (d *DB) InsertTypedEvent(eventType, cameraID, detectType string, timestamp int64, score int, thumbnailData []byte, preBufferMs, postBufferMs int64, id identity) (*EventStartResult, error) {
 	eventID := newUUID()
 	now := time.Now().UTC().Format(time.RFC3339)
-	metadata := fmt.Sprintf(`{"source": "thirdeye", "version": "%s"}`, Version)
 
 	start := timestamp - preBufferMs
 	var end sql.NullInt64
@@ -87,6 +90,31 @@ func (d *DB) InsertTypedEvent(eventType, cameraID, detectType string, timestamp 
 	case EventTypeMotion:
 	default:
 		return nil, fmt.Errorf("unsupported event type %q", eventType)
+	}
+	if eventType == EventTypeSmartDetect && thumbnailData == nil {
+		return nil, fmt.Errorf("smartDetectZone events require a thumbnail")
+	}
+
+	// IDs are generated up front so the event metadata can reference them.
+	var thumbnailID, sdoID string
+	var err error
+	if thumbnailData != nil {
+		if thumbnailID, err = generate24HexID(); err != nil {
+			return nil, fmt.Errorf("generating thumbnailId: %w", err)
+		}
+	}
+	var thumbs []detectedThumbnail
+	var plate *licensePlateMeta
+	if eventType == EventTypeSmartDetect {
+		sdoID = newUUID()
+		thumbs = []detectedThumbnail{newDetectedThumbnail(detectType, sdoID, thumbnailID, score, timestamp, id)}
+		if id.LicensePlate != "" {
+			plate = &licensePlateMeta{Name: id.LicensePlate, ConfidenceLevel: score}
+		}
+	}
+	metadata, err := newEventMetadata(thumbs, plate)
+	if err != nil {
+		return nil, fmt.Errorf("building metadata: %w", err)
 	}
 
 	tx, err := d.conn.Begin()
@@ -105,24 +133,21 @@ func (d *DB) InsertTypedEvent(eventType, cameraID, detectType string, timestamp 
 		return nil, fmt.Errorf("inserting event: %w", err)
 	}
 
-	var thumbnailID string
 	if thumbnailData != nil {
-		if thumbnailID, err = insertThumbnail(tx, eventID, cameraID, thumbnailData, now); err != nil {
+		if err := insertThumbnail(tx, thumbnailID, eventID, cameraID, thumbnailData, timestamp, now); err != nil {
 			return nil, err
 		}
 	}
 
 	result := &EventStartResult{EventID: eventID}
 	if eventType == EventTypeSmartDetect {
-		if thumbnailID == "" {
-			return nil, fmt.Errorf("smartDetectZone events require a thumbnail")
-		}
-		sdoID, err := insertSmartDetectObject(tx, eventID, cameraID, detectType, thumbnailID, timestamp, score, now)
-		if err != nil {
+		if err := insertSmartDetectObject(tx, sdoID, eventID, cameraID, detectType, thumbnailID, timestamp, score, now); err != nil {
 			return nil, err
 		}
 		result.SmartDetectObjectID = sdoID
 	}
+
+	result.labelOutcome = refreshLabelsInSavepoint(tx, eventID)
 
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("committing transaction: %w", err)
@@ -130,24 +155,27 @@ func (d *DB) InsertTypedEvent(eventType, cameraID, detectType string, timestamp 
 	return result, nil
 }
 
-func insertThumbnail(tx *sql.Tx, eventID, cameraID string, data []byte, now string) (string, error) {
-	// 24-char hex id: Protect routes these to the local thumbnails table.
-	thumbnailID, err := generate24HexID()
-	if err != nil {
-		return "", fmt.Errorf("generating thumbnailId: %w", err)
-	}
-	// "updatedAt" matches the deployed 1.0.0 binary (that column was added there but never committed).
-	_, err = tx.Exec(`INSERT INTO thumbnails (id, "eventId", "cameraId", "createdAt", "updatedAt", content)
-		VALUES ($1, $2, $3, $4, $5, $6)`,
-		thumbnailID, eventID, cameraID, now, now, data)
-	if err != nil {
-		return "", fmt.Errorf("inserting thumbnail: %w", err)
-	}
-	return thumbnailID, nil
+const insertThumbnailSQL = `INSERT INTO thumbnails (id, "eventId", "cameraId", "createdAt", "updatedAt", content,
+	"isFullfov", "timestamp", width, height)
+	VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8, $9)`
+
+// thumbnailArgs returns the arguments for insertThumbnailSQL. Width and height come from
+// the JPEG header, timestamp is the detection time, like native full-FOV thumbnails.
+func thumbnailArgs(thumbnailID, eventID, cameraID string, data []byte, timestamp int64, now string) []any {
+	w, h := jpegDimensions(data)
+	return []any{thumbnailID, eventID, cameraID, now, now, data, timestamp, w, h}
 }
 
-func insertSmartDetectObject(tx *sql.Tx, eventID, cameraID, detectType, thumbnailID string, detectedAt int64, score int, now string) (string, error) {
-	sdoID := newUUID()
+// insertThumbnail stores a JPEG. thumbnailID must be 24 hex chars: Protect routes those
+// to the local thumbnails table.
+func insertThumbnail(tx *sql.Tx, thumbnailID, eventID, cameraID string, data []byte, timestamp int64, now string) error {
+	if _, err := tx.Exec(insertThumbnailSQL, thumbnailArgs(thumbnailID, eventID, cameraID, data, timestamp, now)...); err != nil {
+		return fmt.Errorf("inserting thumbnail: %w", err)
+	}
+	return nil
+}
+
+func insertSmartDetectObject(tx *sql.Tx, sdoID, eventID, cameraID, detectType, thumbnailID string, detectedAt int64, score int, now string) error {
 	attributes := fmt.Sprintf(`{"confidence": %d}`, score)
 	_, err := tx.Exec(`INSERT INTO "smartDetectObjects" (id, "eventId", "thumbnailId", "cameraId",
 		type, attributes, "detectedAt", metadata, "createdAt", "updatedAt")
@@ -155,9 +183,9 @@ func insertSmartDetectObject(tx *sql.Tx, eventID, cameraID, detectType, thumbnai
 		sdoID, eventID, thumbnailID, cameraID, detectType, attributes,
 		detectedAt, now, now)
 	if err != nil {
-		return "", fmt.Errorf("inserting smartDetectObject: %w", err)
+		return fmt.Errorf("inserting smartDetectObject: %w", err)
 	}
-	return sdoID, nil
+	return nil
 }
 
 // ErrEventNotAttachable is returned when the event does not exist, was not created by
@@ -187,49 +215,56 @@ func mergeSmartDetectTypes(current string, detectType string) (string, bool, err
 	return string(out), true, nil
 }
 
+// AttachResult is returned by AttachType.
+type AttachResult struct {
+	SmartDetectObjectID string
+	labelOutcome
+}
+
 // AttachType adds a smart detect type to an existing thirdeye smartDetectZone event:
-// appends to events.smartDetectTypes, raises events.score if higher, and inserts a
-// smartDetectObject (with its own thumbnail if given, otherwise reusing the event's).
+// appends to events.smartDetectTypes and metadata.detectedThumbnails, raises events.score
+// if higher, inserts a smartDetectObject (with its own thumbnail if given, otherwise
+// reusing the event's) and refreshes the event's "detectionLabels" row.
 // Idempotent: attaching a type the event already has returns the existing SDO id.
-func (d *DB) AttachType(eventID, detectType string, timestamp int64, score int, thumbnailData []byte) (string, error) {
+func (d *DB) AttachType(eventID, detectType string, timestamp int64, score int, thumbnailData []byte, id identity) (*AttachResult, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	tx, err := d.conn.Begin()
 	if err != nil {
-		return "", fmt.Errorf("beginning transaction: %w", err)
+		return nil, fmt.Errorf("beginning transaction: %w", err)
 	}
 	defer tx.Rollback()
 
 	var cameraID, eventType string
-	var types sql.NullString
+	var types, metadata sql.NullString
 	var curScore sql.NullInt64
-	err = tx.QueryRow(`SELECT "cameraId", type, "smartDetectTypes"::text, score
+	err = tx.QueryRow(`SELECT "cameraId", type, "smartDetectTypes"::text, metadata::text, score
 		FROM events
 		WHERE id = $1 AND metadata::jsonb->>'source' = 'thirdeye'
-		FOR UPDATE`, eventID).Scan(&cameraID, &eventType, &types, &curScore)
+		FOR UPDATE`, eventID).Scan(&cameraID, &eventType, &types, &metadata, &curScore)
 	if err == sql.ErrNoRows {
-		return "", ErrEventNotAttachable
+		return nil, ErrEventNotAttachable
 	}
 	if err != nil {
-		return "", fmt.Errorf("loading event: %w", err)
+		return nil, fmt.Errorf("loading event: %w", err)
 	}
 	if eventType != EventTypeSmartDetect {
-		return "", ErrEventNotAttachable
+		return nil, ErrEventNotAttachable
 	}
 
 	merged, changed, err := mergeSmartDetectTypes(types.String, detectType)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if !changed {
 		var existing string
 		err = tx.QueryRow(`SELECT id FROM "smartDetectObjects" WHERE "eventId" = $1 AND type = $2 LIMIT 1`,
 			eventID, detectType).Scan(&existing)
 		if err == nil {
-			return existing, tx.Commit()
+			return &AttachResult{SmartDetectObjectID: existing}, tx.Commit()
 		}
 		if err != sql.ErrNoRows {
-			return "", fmt.Errorf("loading smartDetectObject: %w", err)
+			return nil, fmt.Errorf("loading smartDetectObject: %w", err)
 		}
 	}
 
@@ -237,59 +272,88 @@ func (d *DB) AttachType(eventID, detectType string, timestamp int64, score int, 
 	if curScore.Valid && int(curScore.Int64) > newScore {
 		newScore = int(curScore.Int64)
 	}
-	if _, err = tx.Exec(`UPDATE events SET "smartDetectTypes" = $1::json, score = $2, "updatedAt" = $3 WHERE id = $4`,
-		merged, newScore, now, eventID); err != nil {
-		return "", fmt.Errorf("updating event types: %w", err)
-	}
 
 	var thumbnailID string
 	if thumbnailData != nil {
-		if thumbnailID, err = insertThumbnail(tx, eventID, cameraID, thumbnailData, now); err != nil {
-			return "", err
+		if thumbnailID, err = generate24HexID(); err != nil {
+			return nil, fmt.Errorf("generating thumbnailId: %w", err)
+		}
+		if err := insertThumbnail(tx, thumbnailID, eventID, cameraID, thumbnailData, timestamp, now); err != nil {
+			return nil, err
 		}
 	} else {
 		err = tx.QueryRow(`SELECT "thumbnailId" FROM "smartDetectObjects" WHERE "eventId" = $1
 			ORDER BY "detectedAt" LIMIT 1`, eventID).Scan(&thumbnailID)
 		if err != nil {
-			return "", fmt.Errorf("no thumbnail given and none to reuse: %w", err)
+			return nil, fmt.Errorf("no thumbnail given and none to reuse: %w", err)
 		}
 	}
 
-	sdoID, err := insertSmartDetectObject(tx, eventID, cameraID, detectType, thumbnailID, timestamp, score, now)
+	sdoID := newUUID()
+	if err := insertSmartDetectObject(tx, sdoID, eventID, cameraID, detectType, thumbnailID, timestamp, score, now); err != nil {
+		return nil, err
+	}
+
+	var plate *licensePlateMeta
+	if id.LicensePlate != "" {
+		plate = &licensePlateMeta{Name: id.LicensePlate, ConfidenceLevel: score}
+	}
+	newMeta, err := mergeMetadata(metadata.String,
+		[]detectedThumbnail{newDetectedThumbnail(detectType, sdoID, thumbnailID, score, timestamp, id)}, plate)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
+	if _, err = tx.Exec(`UPDATE events SET "smartDetectTypes" = $1::json, score = $2, metadata = $3::json, "updatedAt" = $4
+		WHERE id = $5`,
+		merged, newScore, newMeta, now, eventID); err != nil {
+		return nil, fmt.Errorf("updating event: %w", err)
+	}
+
+	res := &AttachResult{SmartDetectObjectID: sdoID}
+	res.labelOutcome = refreshLabelsInSavepoint(tx, eventID)
+
 	if err := tx.Commit(); err != nil {
-		return "", fmt.Errorf("committing transaction: %w", err)
+		return nil, fmt.Errorf("committing transaction: %w", err)
 	}
-	return sdoID, nil
+	return res, nil
 }
 
-// UpdateEventEnd sets the end timestamp on an event.
-func (d *DB) UpdateEventEnd(eventID string, timestamp int64, postBufferMs int64) error {
+// UpdateEventEnd sets the end timestamp on an event and refreshes its "detectionLabels" row.
+func (d *DB) UpdateEventEnd(eventID string, timestamp int64, postBufferMs int64) (labelOutcome, error) {
 	adjustedEnd := timestamp + postBufferMs
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	result, err := d.conn.Exec(`UPDATE events SET "end" = $1, "updatedAt" = $2 WHERE id = $3`,
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return labelOutcome{}, fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	result, err := tx.Exec(`UPDATE events SET "end" = $1, "updatedAt" = $2 WHERE id = $3`,
 		adjustedEnd, now, eventID)
 	if err != nil {
-		return fmt.Errorf("updating event end: %w", err)
+		return labelOutcome{}, fmt.Errorf("updating event end: %w", err)
 	}
 
 	rows, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("checking rows affected: %w", err)
+		return labelOutcome{}, fmt.Errorf("checking rows affected: %w", err)
 	}
 	if rows == 0 {
-		return fmt.Errorf("event not found: %s", eventID)
+		return labelOutcome{}, fmt.Errorf("event not found: %s", eventID)
 	}
-	return nil
+
+	lo := refreshLabelsInSavepoint(tx, eventID)
+	if err := tx.Commit(); err != nil {
+		return labelOutcome{}, fmt.Errorf("committing transaction: %w", err)
+	}
+	return lo, nil
 }
 
 type Camera struct {
-	ID                  string `json:"id"`
-	MAC                 string `json:"mac"`
-	Host                string `json:"host"`
+	ID                   string `json:"id"`
+	MAC                  string `json:"mac"`
+	Host                 string `json:"host"`
 	ThirdPartyCameraInfo string `json:"thirdPartyCameraInfo,omitempty"`
 }
 

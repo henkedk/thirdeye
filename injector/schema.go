@@ -22,6 +22,14 @@ var requiredTables = map[string][]string{
 	},
 	"thumbnails": {
 		"id", "eventId", "cameraId", "createdAt", "updatedAt", "content",
+		"isFullfov", "timestamp", "width", "height",
+	},
+	// Protect Search: an event is only found if it has a detectionLabels row.
+	"detectionLabels": {
+		"id", "eventId", "labels", "flattenIdentities", "createdAt", "updatedAt",
+	},
+	"labels": {
+		"id", "lid", "name", "lastSeen", "createdAt", "updatedAt",
 	},
 	"cameras": {
 		"id", "mac", "host", "isThirdPartyCamera", "isAdopted",
