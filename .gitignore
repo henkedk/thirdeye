@@ -15,3 +15,14 @@ injector/thirdeye-injector
 injector/thirdeye-injector-*
 injector/thirdeye-injector
 CLAUDE.md
+
+# local, never commit
+bridge/test_config.yaml
+bridge/*config*.yaml
+!bridge/config.example.yaml
+thirdeye-injector-arm64
+.claude/
+tools/
+fetch_udm_schema.sh
+get_schema.py
+REPORT-*.md
