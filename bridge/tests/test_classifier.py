@@ -1,9 +1,13 @@
-"""Tests for thirdeye_bridge.classifier."""
+"""Tests for thirdeye_bridge.classifier (type mapping + DetectionTracker)."""
 
+import asyncio
 import time
-from unittest.mock import patch
 
-from thirdeye_bridge.classifier import Classifier, TYPE_MAP, WATCHED_TYPES
+import pytest
+
+from thirdeye_bridge.classifier import TYPE_MAP, WATCHED_TYPES, DetectionTracker
+
+DEB = 0.05  # debounce used in tests (seconds)
 
 
 class TestTypeMapping:
@@ -24,100 +28,302 @@ class TestTypeMapping:
         assert set(WATCHED_TYPES) == set(TYPE_MAP.keys())
 
 
-class TestClassifierDetectionLifecycle:
-    def test_start_returns_start_action(self):
-        c = Classifier(debounce_sec=2.0)
-        result = c.process_detection("cam1", "people", True)
-        assert result == ("start", "person")
+class FakeInjector:
+    """Records calls; start/attach can be gated or made to fail."""
 
-    def test_duplicate_start_returns_none(self):
-        c = Classifier(debounce_sec=2.0)
-        c.process_detection("cam1", "people", True)
-        c.mark_started("cam1", "people", "evt-1", "person")
-        result = c.process_detection("cam1", "people", True)
-        assert result is None
+    def __init__(self):
+        self.calls: list[tuple] = []
+        self.gate: asyncio.Event | None = None
+        self.fail_start = 0
+        self._n = 0
 
-    def test_end_returns_end_action(self):
-        c = Classifier(debounce_sec=2.0)
-        c.process_detection("cam1", "people", True)
-        c.mark_started("cam1", "people", "evt-1", "person")
-        result = c.process_detection("cam1", "people", False)
-        assert result == ("end", "person")
+    async def start(self, camera_id, protect_type, channel, ts):
+        self.calls.append(("start", camera_id, protect_type, ts))
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.fail_start:
+            self.fail_start -= 1
+            raise RuntimeError("injector down")
+        self._n += 1
+        return f"evt-{self._n}"
 
-    def test_end_without_start_returns_none(self):
-        c = Classifier(debounce_sec=2.0)
-        result = c.process_detection("cam1", "people", False)
-        assert result is None
+    async def attach(self, event_id, camera_id, protect_type, channel, ts):
+        self.calls.append(("attach", event_id, protect_type, ts))
 
-    def test_mark_ended_returns_active_detection(self):
-        c = Classifier(debounce_sec=2.0)
-        c.process_detection("cam1", "people", True)
-        c.mark_started("cam1", "people", "evt-1", "person")
-        active = c.mark_ended("cam1", "people")
-        assert active is not None
-        assert active.event_id == "evt-1"
-        assert active.protect_type == "person"
+    async def end(self, event_id, camera_id, ts):
+        self.calls.append(("end", event_id, ts))
 
-    def test_mark_ended_without_active_returns_none(self):
-        c = Classifier(debounce_sec=2.0)
-        assert c.mark_ended("cam1", "people") is None
+    def kinds(self):
+        return [c[0] for c in self.calls]
 
 
-class TestClassifierDebounce:
-    def test_restart_within_debounce_is_suppressed(self):
-        c = Classifier(debounce_sec=2.0)
-        # Start
-        c.process_detection("cam1", "people", True)
-        c.mark_started("cam1", "people", "evt-1", "person")
-        # End
-        c.process_detection("cam1", "people", False)
-        c.mark_ended("cam1", "people")
-        # Immediately restart — should be debounced
-        result = c.process_detection("cam1", "people", True)
-        assert result is None
-
-    @patch("thirdeye_bridge.classifier.time")
-    def test_restart_after_debounce_is_allowed(self, mock_time):
-        mock_time.monotonic = time.monotonic
-        c = Classifier(debounce_sec=0.01)
-        # Start
-        c.process_detection("cam1", "people", True)
-        c.mark_started("cam1", "people", "evt-1", "person")
-        # End
-        c.process_detection("cam1", "people", False)
-        c.mark_ended("cam1", "people")
-        # Wait past debounce
-        import time as _time
-        _time.sleep(0.02)
-        result = c.process_detection("cam1", "people", True)
-        assert result == ("start", "person")
+def make(inj, **kw):
+    kw.setdefault("debounce_sec", DEB)
+    return DetectionTracker(inj.start, inj.end, attach_fn=inj.attach, **kw)
 
 
-class TestClassifierMultiCamera:
-    def test_different_cameras_independent(self):
-        c = Classifier(debounce_sec=2.0)
-        r1 = c.process_detection("cam1", "people", True)
-        r2 = c.process_detection("cam2", "people", True)
-        assert r1 == ("start", "person")
-        assert r2 == ("start", "person")
+async def settle(tracker, extra=0.0):
+    await asyncio.sleep(DEB * 2 + extra)
+    await tracker.drain()
 
-    def test_different_types_independent(self):
-        c = Classifier(debounce_sec=2.0)
-        r1 = c.process_detection("cam1", "people", True)
-        r2 = c.process_detection("cam1", "vehicle", True)
-        assert r1 == ("start", "person")
-        assert r2 == ("start", "vehicle")
 
-    def test_unknown_type_returns_none(self):
-        c = Classifier(debounce_sec=2.0)
-        result = c.process_detection("cam1", "face", True)
-        assert result is None
+class TestLifecycle:
+    async def test_start_then_end_after_debounce(self):
+        inj = FakeInjector()
+        t = make(inj)
+        t.update("cam1", "people", True, timestamp_ms=1000)
+        await t.drain()
+        assert inj.calls == [("start", "cam1", "person", 1000)]
+        t.update("cam1", "people", False, timestamp_ms=2000)
+        await asyncio.sleep(DEB / 3)
+        assert inj.kinds() == ["start"], "end must be delayed by debounce"
+        await settle(t)
+        assert inj.calls[-1] == ("end", "evt-1", 2000), "end uses the off-edge timestamp"
+        assert t.open_events() == {}
 
-    def test_remove_camera_clears_state(self):
-        c = Classifier(debounce_sec=2.0)
-        c.process_detection("cam1", "people", True)
-        c.mark_started("cam1", "people", "evt-1", "person")
-        c.remove_camera("cam1")
-        # After removal, start should work again
-        result = c.process_detection("cam1", "people", True)
-        assert result == ("start", "person")
+    async def test_unknown_type_ignored(self):
+        inj = FakeInjector()
+        t = make(inj)
+        t.update("cam1", "face", True)
+        await t.drain()
+        assert inj.calls == []
+
+    async def test_repeated_on_is_single_start(self):
+        inj = FakeInjector()
+        t = make(inj)
+        for _ in range(5):
+            t.update("cam1", "people", True)
+        await t.drain()
+        assert inj.kinds() == ["start"]
+
+    async def test_end_without_start_is_noop(self):
+        inj = FakeInjector()
+        t = make(inj)
+        t.update("cam1", "people", False)
+        await settle(t)
+        assert inj.calls == []
+
+
+class TestStartInFlightRace:
+    async def test_duplicate_on_while_start_in_flight(self):
+        inj = FakeInjector()
+        inj.gate = asyncio.Event()
+        t = make(inj)
+        t.update("cam1", "people", True)
+        await asyncio.sleep(0)
+        t.update("cam1", "people", False)
+        t.update("cam1", "people", True)  # flaps back on while start in flight
+        t.update("cam1", "people", True)
+        inj.gate.set()
+        await settle(t)
+        assert inj.kinds() == ["start"], "no duplicate start, no end (still detected)"
+        assert t.get_state("cam1", "people").event_id == "evt-1"
+
+    async def test_off_while_start_in_flight_is_queued(self):
+        inj = FakeInjector()
+        inj.gate = asyncio.Event()
+        t = make(inj)
+        t.update("cam1", "people", True, timestamp_ms=1000)
+        await asyncio.sleep(0)
+        t.update("cam1", "people", False, timestamp_ms=1500)
+        await asyncio.sleep(DEB * 2)
+        assert inj.kinds() == ["start"]  # still blocked
+        inj.gate.set()
+        await settle(t)
+        assert inj.calls == [("start", "cam1", "person", 1000), ("end", "evt-1", 1500)]
+        st = t.get_state("cam1", "people")
+        assert st.event_id is None and not st.detected and not st.starting
+
+    async def test_new_detection_after_queued_end_starts_new_event(self):
+        inj = FakeInjector()
+        inj.gate = asyncio.Event()
+        t = make(inj)
+        t.update("cam1", "people", True)
+        await asyncio.sleep(0)
+        t.update("cam1", "people", False)
+        inj.gate.set()
+        await settle(t)
+        t.update("cam1", "people", True)
+        await t.drain()
+        assert inj.kinds() == ["start", "end", "start"]
+
+
+class TestStartFailure:
+    async def test_failure_clears_state_and_next_push_retries(self):
+        inj = FakeInjector()
+        inj.fail_start = 1
+        t = make(inj)
+        t.update("cam1", "people", True)
+        await t.drain()
+        st = t.get_state("cam1", "people")
+        assert st.event_id is None and not st.detected and not st.starting
+        # Next push still reports the person -> retry
+        t.update("cam1", "people", True)
+        await t.drain()
+        assert inj.kinds() == ["start", "start"]
+        assert t.get_state("cam1", "people").event_id == "evt-1"
+
+    async def test_failure_with_off_in_flight_sends_no_end(self):
+        inj = FakeInjector()
+        inj.fail_start = 1
+        inj.gate = asyncio.Event()
+        t = make(inj)
+        t.update("cam1", "people", True)
+        await asyncio.sleep(0)
+        t.update("cam1", "people", False)
+        inj.gate.set()
+        await settle(t)
+        assert inj.kinds() == ["start"]
+
+
+class TestDebounceMerge:
+    async def test_resume_within_debounce_keeps_same_event(self):
+        inj = FakeInjector()
+        t = make(inj)
+        t.update("cam1", "people", True)
+        await t.drain()
+        t.update("cam1", "people", False, timestamp_ms=2000)
+        await asyncio.sleep(DEB / 3)
+        t.update("cam1", "people", True)  # back within debounce
+        await settle(t)
+        assert inj.kinds() == ["start"], "pending end cancelled, no new start"
+        assert t.get_state("cam1", "people").event_id == "evt-1"
+        t.update("cam1", "people", False, timestamp_ms=5000)
+        await settle(t)
+        assert inj.calls[-1] == ("end", "evt-1", 5000)
+        assert inj.kinds() == ["start", "end"]
+
+    async def test_restart_after_debounce_is_new_event(self):
+        inj = FakeInjector()
+        t = make(inj)
+        t.update("cam1", "people", True)
+        await t.drain()
+        t.update("cam1", "people", False)
+        await settle(t)
+        t.update("cam1", "people", True)
+        await t.drain()
+        assert inj.kinds() == ["start", "end", "start"]
+        assert t.get_state("cam1", "people").event_id == "evt-2"
+
+
+class TestIndependence:
+    async def test_cameras_and_types_independent(self):
+        inj = FakeInjector()
+        t = make(inj)
+        t.update("cam1", "people", True)
+        t.update("cam2", "people", True)
+        t.update("cam1", "vehicle", True)
+        await t.drain()
+        starts = sorted((c[1], c[2]) for c in inj.calls if c[0] == "start")
+        assert starts == [("cam1", "person"), ("cam1", "vehicle"), ("cam2", "person")]
+
+
+class TestMaxDuration:
+    async def test_stuck_event_force_ended(self):
+        inj = FakeInjector()
+        t = make(inj, max_duration_sec=0.05, clock_ms=lambda: 9999)
+        t.update("cam1", "people", True)
+        await t.drain()
+        assert t.force_end_stuck() == 0
+        await asyncio.sleep(0.06)
+        assert t.force_end_stuck() == 1
+        await t.drain()
+        assert inj.calls[-1] == ("end", "evt-1", 9999)
+        st = t.get_state("cam1", "people")
+        assert st.event_id is None and not st.detected
+        # Still detected on the next push -> a fresh event
+        t.update("cam1", "people", True)
+        await t.drain()
+        assert inj.kinds() == ["start", "end", "start"]
+
+    async def test_zero_disables(self):
+        inj = FakeInjector()
+        t = make(inj, max_duration_sec=0)
+        t.update("cam1", "people", True)
+        await t.drain()
+        assert t.force_end_stuck() == 0
+
+
+class TestEndCamera:
+    async def test_end_camera_ends_open_and_pending(self):
+        inj = FakeInjector()
+        t = make(inj, clock_ms=lambda: 7777)
+        t.update("cam1", "people", True)
+        t.update("cam1", "vehicle", True)
+        t.update("cam2", "people", True)
+        await t.drain()
+        t.update("cam1", "vehicle", False)  # pending debounced end
+        await t.end_camera("cam1")
+        await settle(t)
+        ends = sorted(c[1] for c in inj.calls if c[0] == "end")
+        assert len(ends) == 2, "each cam1 event ended exactly once"
+        assert set(t.open_events()) == {"evt-3"}  # cam2 untouched
+        assert t.get_state("cam1", "people") is None
+
+    async def test_end_camera_during_start_in_flight(self):
+        inj = FakeInjector()
+        inj.gate = asyncio.Event()
+        t = make(inj)
+        t.update("cam1", "people", True)
+        await asyncio.sleep(0)
+        await t.end_camera("cam1")
+        inj.gate.set()
+        await settle(t)
+        assert inj.kinds() == ["start", "end"]
+
+
+class TestMultiType:
+    async def test_second_type_attaches_to_open_event(self):
+        inj = FakeInjector()
+        t = make(inj, multi_type=True)
+        t.update("cam1", "people", True, timestamp_ms=1000)
+        await t.drain()
+        t.update("cam1", "dog_cat", True, timestamp_ms=1500)
+        await t.drain()
+        assert inj.calls == [("start", "cam1", "person", 1000), ("attach", "evt-1", "animal", 1500)]
+        t.update("cam1", "people", False, timestamp_ms=2000)
+        await settle(t)
+        assert "end" not in inj.kinds(), "event stays open while animal is detected"
+        t.update("cam1", "dog_cat", False, timestamp_ms=3000)
+        await settle(t)
+        assert inj.calls[-1] == ("end", "evt-1", 3000)
+        assert inj.kinds().count("end") == 1
+
+    async def test_simultaneous_types_serialised(self):
+        inj = FakeInjector()
+        t = make(inj, multi_type=True)
+        t.update("cam1", "people", True)
+        t.update("cam1", "dog_cat", True)  # same push, before first start returns
+        await t.drain()
+        assert inj.kinds() == ["start", "attach"]
+
+    async def test_other_camera_not_attached(self):
+        inj = FakeInjector()
+        t = make(inj, multi_type=True)
+        t.update("cam1", "people", True)
+        t.update("cam2", "dog_cat", True)
+        await t.drain()
+        assert inj.kinds() == ["start", "start"]
+
+    async def test_disabled_by_default(self):
+        inj = FakeInjector()
+        t = make(inj)
+        t.update("cam1", "people", True)
+        await t.drain()
+        t.update("cam1", "dog_cat", True)
+        await t.drain()
+        assert inj.kinds() == ["start", "start"]
+
+    async def test_attach_failure_falls_back_to_new_event(self):
+        inj = FakeInjector()
+
+        async def bad_attach(*a):
+            raise RuntimeError("404 not found")
+
+        t = DetectionTracker(inj.start, inj.end, attach_fn=bad_attach, multi_type=True, debounce_sec=DEB)
+        t.update("cam1", "people", True)
+        await t.drain()
+        t.update("cam1", "dog_cat", True)
+        await t.drain()
+        assert inj.kinds() == ["start", "start"]
+        assert len(t.open_events()) == 2

@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const Version = "1.0.0"
+const Version = "1.2.0"
 
 func main() {
 	configPath := flag.String("config", "/data/thirdeye-injector/config.yaml", "path to config file")

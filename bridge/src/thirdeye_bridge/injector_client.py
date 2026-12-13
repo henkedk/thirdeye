@@ -86,8 +86,66 @@ class InjectorClient:
         result = await self._request("POST", "/event/start", json=payload)
         return EventStartResult(
             event_id=result["eventId"],
-            smart_detect_object_id=result["smartDetectObjectId"],
+            smart_detect_object_id=result.get("smartDetectObjectId", ""),
         )
+
+    # --- Endpoints below need the updated injector (>= 1.1.0) -----------------
+
+    async def attach_type(
+        self,
+        event_id: str,
+        detect_type: str,
+        timestamp_ms: int,
+        score: int,
+        thumbnail_b64: str | None = None,
+    ) -> str:
+        """Add a smartDetectType/smartDetectObject to an open event. Returns the SDO id."""
+        payload = {
+            "eventId": event_id,
+            "type": detect_type,
+            "timestamp": timestamp_ms,
+            "score": score,
+        }
+        if thumbnail_b64:
+            payload["thumbnail"] = thumbnail_b64
+        result = await self._request("POST", "/event/attach", json=payload)
+        return result.get("smartDetectObjectId", "")
+
+    async def start_motion_event(
+        self,
+        camera_id: str,
+        timestamp_ms: int,
+        score: int,
+        thumbnail_b64: str | None = None,
+    ) -> EventStartResult:
+        payload = {
+            "cameraId": camera_id,
+            "eventType": "motion",
+            "timestamp": timestamp_ms,
+            "score": score,
+        }
+        if thumbnail_b64:
+            payload["thumbnail"] = thumbnail_b64
+        result = await self._request("POST", "/event/start", json=payload)
+        return EventStartResult(event_id=result["eventId"], smart_detect_object_id="")
+
+    async def ring_event(
+        self,
+        camera_id: str,
+        timestamp_ms: int,
+        thumbnail_b64: str | None = None,
+    ) -> str:
+        """Create an instantaneous doorbell "ring" event. Returns the event id."""
+        payload = {
+            "cameraId": camera_id,
+            "eventType": "ring",
+            "timestamp": timestamp_ms,
+            "score": 100,
+        }
+        if thumbnail_b64:
+            payload["thumbnail"] = thumbnail_b64
+        result = await self._request("POST", "/event/start", json=payload)
+        return result["eventId"]
 
     async def end_event(self, event_id: str, timestamp_ms: int) -> None:
         await self._request("POST", "/event/end", json={

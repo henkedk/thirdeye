@@ -2,7 +2,7 @@
 
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 import yaml
@@ -50,13 +50,34 @@ class CameraCredentials:
 @dataclass
 class DiscoveryConfig:
     poll_interval_sec: int = 60
+    # Per-camera connect back-off: starts at poll_interval_sec, doubles, capped.
+    backoff_max_sec: int = 1800
+    # Bad credentials / locked login: start higher so the camera lock can expire.
+    credentials_backoff_sec: int = 900
+    credentials_backoff_max_sec: int = 7200
+    # Baichuan connection health check
+    health_check_interval_sec: int = 60
+    health_fail_threshold: int = 3
 
 
 @dataclass
 class DetectionConfig:
     debounce_sec: float = 2.0
     snapshot_on_detect: bool = True
+    # Reolink stream used for snapshots: "main" (full resolution, reolink_aio default) or "sub".
+    snapshot_stream: str = "main"
     default_score: int = 85
+    # Force-end an event that has been open longer than this (0 = never).
+    max_event_duration_sec: float = 600.0
+    # --- Features that need the updated injector (keep OFF until it is deployed) ---
+    # One Protect event with several smartDetectTypes per camera (POST /event/attach).
+    multi_type_events: bool = False
+    # Reolink motion -> Protect "motion" events.
+    motion_events: bool = False
+    motion_debounce_sec: float = 5.0
+    motion_snapshot: bool = False
+    # Doorbell press (visitor) -> Protect "ring" events.
+    doorbell_events: bool = False
 
 
 @dataclass
@@ -73,6 +94,14 @@ class BridgeConfig:
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
     detection: DetectionConfig = field(default_factory=DetectionConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
+
+
+def _merge_dataclass(obj, values: dict | None):
+    """Copy known keys from a YAML mapping onto a dataclass instance (unknown keys are ignored)."""
+    for f in fields(obj):
+        if values and f.name in values and values[f.name] is not None:
+            setattr(obj, f.name, values[f.name])
+    return obj
 
 
 def load_config(path: str | Path) -> BridgeConfig:
@@ -107,17 +136,11 @@ def load_config(path: str | Path) -> BridgeConfig:
 
     if "discovery" in raw:
         d = raw["discovery"]
-        cfg.discovery = DiscoveryConfig(
-            poll_interval_sec=d.get("poll_interval_sec", cfg.discovery.poll_interval_sec),
-        )
+        cfg.discovery = _merge_dataclass(DiscoveryConfig(), d)
 
     if "detection" in raw:
         det = raw["detection"]
-        cfg.detection = DetectionConfig(
-            debounce_sec=det.get("debounce_sec", cfg.detection.debounce_sec),
-            snapshot_on_detect=det.get("snapshot_on_detect", cfg.detection.snapshot_on_detect),
-            default_score=det.get("default_score", cfg.detection.default_score),
-        )
+        cfg.detection = _merge_dataclass(DetectionConfig(), det)
 
     if "logging" in raw:
         log = raw["logging"]
